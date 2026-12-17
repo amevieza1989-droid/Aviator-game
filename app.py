@@ -72,7 +72,13 @@ def parse_file_pro(content, jeu_force):
         except: continue
     return res
 
-# ===== V20.1 - CORRECTIONS LONATO 01-90 =====
+# ===== V22 COSTAUD - METHODE FRENO =====
+# Regle bloquee :
+# - GAP VRAIE = suivi_numero - precedent_numero (on compte les 2 lignes)
+# - PROJECTION = on compte sur le PROCHAIN numero (1690), pas sur le dernier (1689)
+#   cible_numero = prochain_numero - GAP
+#   On prend le numero SUR la ligne cible, a la meme position
+# - Si pas de GAP -> PLAN B : CHAUD en position, puis VOISIN, puis MIROIR
 def voisins_lonato(n_int):
     n = int(n_int)
     moins = 90 if n == 1 else n - 1
@@ -88,70 +94,148 @@ def miroir_lonato(n_str):
     return None
 
 def filet_voisin(ticket):
-    res=[]
-    for num in ticket:
-        res.append(voisins_lonato(int(num))[0])
-    return res
+    return [voisins_lonato(int(n))[0] for n in ticket]
 
 def filet_miroir(ticket):
     res=[]
-    for num in ticket:
-        m = miroir_lonato(num)
-        res.append(m if m else voisins_lonato(int(num))[1])
+    for n in ticket:
+        m = miroir_lonato(n)
+        res.append(m if m else voisins_lonato(int(n))[1])
     return res
 
-def moteur_v20(rows, jeu):
-    chrono=list(reversed(rows))
-    all_nums=[]; paires=Counter(); annonce=defaultdict(Counter); prev=[]
+def get_ticket(row):
+    try:
+        return [x.zfill(2) for x in row[4].split('-') if x.strip().isdigit()][:5]
+    except:
+        return []
+
+def moteur_v22(rows, jeu):
+    # rows = DESC (dernier en haut). chrono = ASC (vieux -> recent)
+    chrono = list(reversed(rows))
+    if not chrono:
+        return None
+    last_row = chrono[-1]
+    last_ticket = get_ticket(last_row)
+    last_num = int(last_row[7]) if str(last_row[7]).isdigit() else len(chrono)
+    prochain_num = last_num + 1
+
+    # Index par numero pour retrouver vite une ligne cible
+    by_num = {}
     for r in chrono:
-        win=[x.zfill(2) for x in r[4].split('-') if x.strip().isdigit()]
-        if r[3] in JEUX_10_BOULES and r[5]:
-            bas=[x.zfill(2) for x in r[5].split('-') if x.strip().isdigit()]
-            win_full = win + bas
+        try: by_num[int(r[7])] = r
+        except: pass
+
+    # --- CHAUD par position (pour PLAN B) ---
+    chaud_par_pos = []
+    for p in range(5):
+        c = Counter()
+        for r in chrono[-50:]:
+            t = get_ticket(r)
+            if len(t) == 5:
+                c[t[p]] += 1
+        chaud_par_pos.append([n for n,_ in c.most_common(3)] if c else [])
+
+    # --- ETAPE 1 : Cherche les MATCHS 2,3,4 identiques a meme position ---
+    matchs = []  # liste de (nb_identiques, idx_match, idx_suivi)
+    for i in range(len(chrono)-1):
+        t = get_ticket(chrono[i])
+        if len(t) != 5 or len(last_ticket) != 5:
+            continue
+        nb = sum(1 for p in range(5) if t[p] == last_ticket[p])
+        if nb >= 2:
+            # suivi = tirage juste APRES le match = i+1
+            matchs.append((nb, i, i+1))
+    # On garde les meilleurs d'abord : 4, puis 3, puis 2
+    matchs = sorted(matchs, key=lambda x: -x[0])
+
+    # --- ETAPE 2 : Pour chaque suivi, calcule VRAIE GAP et projette ---
+    votes = [Counter() for _ in range(5)]  # votes par position
+    details = []  # pour affichage
+    for nb, idx_match, idx_suivi in matchs[:30]:  # max 30 matchs pour ne pas ramer
+        suivi_row = chrono[idx_suivi]
+        suivi_ticket = get_ticket(suivi_row)
+        try: suivi_num = int(suivi_row[7])
+        except: suivi_num = idx_suivi
+        match_ticket = get_ticket(chrono[idx_match])
+        for p in range(5):
+            num_suivi = suivi_ticket[p] if p < len(suivi_ticket) else None
+            if not num_suivi:
+                continue
+            # Cherche precedent de ce numero a meme position AVANT le suivi
+            prev_num = None
+            for j in range(idx_suivi-1, -1, -1):
+                tj = get_ticket(chrono[j])
+                if len(tj)==5 and tj[p]==num_suivi:
+                    try: prev_num = int(chrono[j][7])
+                    except: prev_num = j
+                    break
+            if prev_num is None:
+                continue
+            gap_vraie = suivi_num - prev_num  # compte les 2 lignes (methode FRENO)
+            if gap_vraie <= 0:
+                continue
+            # PROJECTION sur PROCHAIN numero (1690), pas sur dernier (1689)
+            cible_num = prochain_num - gap_vraie
+            cible_row = by_num.get(cible_num)
+            if not cible_row:
+                continue
+            cible_ticket = get_ticket(cible_row)
+            if len(cible_ticket)!=5:
+                continue
+            base = cible_ticket[p]
+            votes[p][base] += nb  # on pondere par nb identiques : un match 4 pese plus qu'un match 2
+            if len(details) < 15:
+                details.append(f"Match {nb}/5 #{chrono[idx_match][7]} -> Suivi #{suivi_num} Pos{p+1} {num_suivi} GAP {gap_vraie} -> Cible #{cible_num} = {base}")
+
+    # --- ETAPE 3 : Choix final par position + PLAN B ---
+    T1 = []
+    explications = []
+    for p in range(5):
+        if votes[p]:
+            choix, nb_votes = votes[p].most_common(1)[0]
+            T1.append(choix)
+            explications.append(f"Pos{p+1}: {choix} par VOTE ({nb_votes} pts)")
         else:
-            win_full = win
-        all_nums.extend(win_full)
-        for i in range(len(win_full)):
-            for j in range(i+1,len(win_full)):
-                paires[tuple(sorted([win_full[i],win_full[j]]))]+=1
-        if prev:
-            for p in prev:
-                for cur in win_full: annonce[p][cur]+=1
-        prev=win_full
+            # PLAN B 1 : CHAUD en position
+            chaud = chaud_par_pos[p][0] if chaud_par_pos[p] else None
+            if chaud:
+                T1.append(chaud)
+                explications.append(f"Pos{p+1}: {chaud} par CHAUD (pas de GAP)")
+            else:
+                # PLAN B 2 : VOISIN du dernier
+                v = voisins_lonato(int(last_ticket[p]))[0] if len(last_ticket)==5 else "01"
+                # PLAN B 3 : si voisin deja pris, MIROIR
+                if v in T1:
+                    m = miroir_lonato(last_ticket[p])
+                    v = m if m else v
+                T1.append(v)
+                explications.append(f"Pos{p+1}: {v} par VOISIN/MIROIR (pas de GAP)")
 
-    cnt=Counter(all_nums)
-    chauds=[n for n,c in cnt.most_common(20)]
-    if len(chauds)<12: chauds=["01","05","12","25","33","47","52","69","70","81","85","90"]
-    top_paires=paires.most_common(6)
-    
-    if rows:
-        last_haut=[x.zfill(2) for x in rows[0][4].split('-') if x.strip().isdigit()]
-        last_bas=[x.zfill(2) for x in rows[0][5].split('-') if x.strip().isdigit()] if rows[0][3] in JEUX_10_BOULES and rows[0][5] else []
-        last = last_haut + last_bas
-        last_5 = last_haut
+    # T2 = Filet qui tourne : Voisin si dernier numero pair, Miroir si impair
+    # Comme ca on couvre les 2 filets sur 2 jours avec 200F
+    if last_num % 2 == 0:
+        T2 = filet_voisin(T1)
+        t2_nom = "T2 FILET VOISIN -1"
     else:
-        last=[]; last_5=[]
+        T2 = filet_miroir(T1)
+        t2_nom = "T2 FILET MIROIR"
 
-    t_ann=[]
-    for ln in last_5:
-        if ln in annonce: t_ann.extend([n for n,_ in annonce[ln].most_common(3)])
-    t_ann=list(dict.fromkeys(t_ann))[:5]
-    if len(t_ann)<5: t_ann+= [n for n in chauds if n not in t_ann][:5-len(t_ann)]
-    
-    retard=sorted([str(i).zfill(2) for i in range(1,91)], key=lambda n: cnt.get(n,0))[:5]
-    
-    t_mix=[]
-    for a,b in zip(chauds, t_ann):
-        if a not in t_mix: t_mix.append(a)
-        if b not in t_mix: t_mix.append(b)
-        if len(t_mix)>=5: break
+    # Stats pour affichage
+    all_nums = []
+    for r in chrono:
+        all_nums.extend(get_ticket(r))
+    cnt = Counter(all_nums)
+    paires = Counter()
+    for r in chrono:
+        t = get_ticket(r)
+        for i in range(len(t)):
+            for j in range(i+1, len(t)):
+                paires[tuple(sorted([t[i], t[j]]))] += 1
 
-    T1_COEUR = chauds[:5]
-    T2_VOISIN = filet_voisin(T1_COEUR)
-    T3_MIROIR = filet_miroir(T1_COEUR)
-    T4_MIX = t_mix[:5]
-
-    return {"T1":T1_COEUR,"T2":T2_VOISIN,"T3":T3_MIROIR,"T4":T4_MIX,"POOL":chauds[:12],"CNT":cnt.most_common(15),"PAIRES":top_paires,"ANN":annonce,"LAST":last_5, "LAST_FULL": last}
+    return {"T1": T1, "T2": T2, "T2_NOM": t2_nom, "LAST": last_ticket, "LAST_NUM": last_num,
+            "PROCHAIN": prochain_num, "MATCHS": matchs, "DETAILS": details,
+            "EXPLI": explications, "CNT": cnt.most_common(10), "PAIRES": paires.most_common(6),
+            "POOL": [n for n,_ in cnt.most_common(12)]}
 
 @app.route('/')
 def home():
@@ -159,61 +243,57 @@ def home():
     btns=""
     for j in JEUX_LISTE:
         c=len(fetch_all(j))
-        bg="#1a1a1a"
-        if c>0: bg="#222"
+        bg="#222" if c>0 else "#1a1a1a"
         btns+=f"<a class='btn' style='background:{bg};color:#fff;border:1px solid #333' href='/analyse?jeu={j}'>ANALYSE {j} ({c})</a>"
     html=f"""
     <html><head><meta name='viewport' content='width=device-width, initial-scale=1'>
     <style>body{{background:#000;color:#fff;font-family:Arial;padding:12px;margin:0}}.btn{{display:block;padding:14px;margin:8px 0;border-radius:12px;text-align:center;text-decoration:none;font-weight:bold;font-size:13px}}</style>
     </head><body>
-    <h1 style='color:gold;text-align:center;margin-top:10px'>LOTO V20 - FILET 01-90</h1>
-    <p style='text-align:center;color:#888'>{total} tirages - V20 Voisin+Miroir Fix</p>
+    <h1 style='color:gold;text-align:center;margin-top:10px'>LOTO V22 COSTAUD</h1>
+    <p style='text-align:center;color:#888'>{total} tirages - V22 Methode FRENO - VRAIE GAP sur 1690</p>
     {btns}
-    <a class='btn' style='background:#25D366;color:#fff;margin-top:12px' href='/backtest?jeu=MATINALE'>BACKTEST 2/5 - V20 FILET</a>
+    <a class='btn' style='background:#25D366;color:#fff;margin-top:12px' href='/backtest?jeu=BENZ'>BACKTEST 2/5 - V22 COSTAUD</a>
     <a class='btn' style='background:#111;color:gold;border:1px solid gold' href='/historique'>📜 HISTORIQUE + IMPORT</a>
-    <div style='text-align:center;margin-top:15px;font-size:10px;color:#444'>V20.1 - Tous jeux neutres - 400F Strategie 2500F/7500F</div>
+    <div style='text-align:center;margin-top:15px;font-size:10px;color:#444'>V22 - SANS GEMINI - 200F - 2 tickets - Calcul seulement</div>
     </body></html>
     """
     return html
 
 @app.route('/analyse')
 def analyse():
-    jeu=request.args.get('jeu','MATINALE'); rows=fetch_all(jeu)
+    jeu=request.args.get('jeu','BENZ'); rows=fetch_all(jeu)
     if not rows: return f"<html><body style='background:#000;color:#fff;padding:12px'><a href='/' style='color:gold'>⬅ ACCUEIL</a><h3>Base vide {jeu} - Importe d'abord</h3></body></html>"
-    res=moteur_v20(rows, jeu)
+    res=moteur_v22(rows, jeu)
+    if not res: return "Erreur"
     chaud_html=''.join([f"<span style='display:inline-block;background:gold;color:#111;padding:5px 10px;border-radius:15px;margin:2px;font-weight:bold'>{n}({c})</span>" for n,c in res['CNT'][:10]])
     paires_html=''.join([f"<span style='display:inline-block;background:#222;border:1px solid gold;color:gold;padding:5px 8px;border-radius:12px;margin:3px;font-size:12px'>{a}-{b} ({cc}x)</span>" for (a,b),cc in res['PAIRES'][:6]])
-    ann_html=""
-    for ln in res['LAST'][:3]:
-        if ln in res['ANN']:
-            top=res['ANN'][ln].most_common(3)
-            ann_html+=f"<div style='background:#111;border:1px solid #555;padding:6px;margin:3px;border-radius:6px'><b>Apres {ln}:</b> {' '.join([f'{n}({c}x)' for n,c in top])}</div>"
+    details_html=''.join([f"<div style='background:#111;border:1px solid #333;padding:6px;margin:3px;border-radius:6px;font-size:11px'>{d}</div>" for d in res['DETAILS'][:10]]) or "<small>Pas de match 2+ trouve - PLAN B utilise</small>"
+    expli_html=''.join([f"<div style='font-size:11px;color:#ccc;padding:2px'>{e}</div>" for e in res['EXPLI']])
     filtres='<div style="display:flex;flex-wrap:wrap;gap:4px;margin:8px 0">'
     for j in JEUX_LISTE:
         active=jeu==j
         filtres+=f"<a href='/analyse?jeu={j}' style=\"background:{'gold' if active else '#222'};color:{'#111' if active else '#fff'};padding:5px 8px;border-radius:15px;text-decoration:none;font-size:10px;font-weight:bold;border:1px solid gold\">{j} ({len(fetch_all(j))})</a>"
     filtres+='</div>'
-    mode = "10B ANALYSE" if jeu in JEUX_10_BOULES else "5B"
-    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:8px'><a href='/' style='color:gold'>⬅ ACCUEIL</a><h3 style='color:gold;text-align:center;border:1px solid gold;padding:8px;border-radius:10px'>V20.1 - {jeu} - {mode} - {len(rows)} tirages - #{rows[0][7]}</h3>{filtres}<div style='background:#141414;padding:10px;border-radius:10px'><div><b>🔥 Chauds:</b><br>{chaud_html}</div><div style='margin-top:8px'><b>🔗 Paires:</b><br>{paires_html}</div><div style='margin-top:8px'><b>🔮 Annonceurs apres {'-'.join(res['LAST'])}:</b><br>{ann_html or '<small>Pas assez</small>'}<br><small style=color:#888>Full dernier: {'-'.join(res['LAST_FULL'])}</small></div><div style='margin-top:12px'><div style='background:gold;color:#111;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>🎯 T1 COEUR<br><span style='font-size:22px'>{' - '.join(res['T1'])}</span><br><small>PERM 100F</small></div><div style='background:#111;border:2px solid #25D366;color:#25D366;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>🛡️ T2 FILET VOISIN -1 [01-90 FIX]<br><span style='font-size:22px;color:#fff'>{' - '.join(res['T2'])}</span><br><small>PERM 100F</small></div><div style='background:#111;border:2px solid #00d4ff;color:#00d4ff;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>🪞 T3 FILET MIROIR 90↔09<br><span style='font-size:22px;color:#fff'>{' - '.join(res['T3'])}</span><br><small>PERM 100F</small></div><div style='background:#222;border:2px solid #ff6b6b;color:#ff6b6b;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>🔥 T4 MIX<br><span style='font-size:22px;color:#fff'>{' - '.join(res['T4'])}</span><br><small>PERM 100F</small></div><div style='margin-top:10px;color:gold'>TOTAL 400F pour viser 2500F / 7500F | POOL: {' - '.join(res['POOL'])}</div></div><div style='margin-top:15px'><a href='/backtest?jeu={jeu}' style='display:block;background:#25D366;color:#fff;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:bold'>TESTER BACKTEST V20.1</a></div></div></body></html>"
+    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:8px'><a href='/' style='color:gold'>⬅ ACCUEIL</a><h3 style='color:gold;text-align:center;border:1px solid gold;padding:8px;border-radius:10px'>V22 COSTAUD - {jeu} - {len(rows)} tirages - Dernier #{res['LAST_NUM']} -> Prochain #{res['PROCHAIN']}</h3>{filtres}<div style='background:#141414;padding:10px;border-radius:10px'><div><b>Dernier #{res['LAST_NUM']} :</b> {' - '.join(res['LAST'])}</div><div style='margin-top:8px'><b>Matchs trouves :</b> {len(res['MATCHS'])} matchs 2+ identiques a meme position</div><div style='margin-top:8px'><b>🔥 Chauds:</b><br>{chaud_html}</div><div style='margin-top:8px'><b>🔗 Paires:</b><br>{paires_html}</div><div style='margin-top:10px'><b>🔍 Details calcul VRAIE GAP (projection sur #{res['PROCHAIN']}) :</b><br>{details_html}</div><div style='margin-top:8px'><b>Explications par position :</b><br>{expli_html}</div><div style='margin-top:12px'><div style='background:gold;color:#111;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>🎯 T1 BASE - A JOUER<br><span style='font-size:26px'>{' - '.join(res['T1'])}</span><br><small>PERM 100F - Methode GAP projetee</small></div><div style='background:#111;border:2px solid #25D366;color:#25D366;padding:12px;border-radius:10px;margin:6px 0;font-weight:bold'>{res['T2_NOM']}<br><span style='font-size:26px;color:#fff'>{' - '.join(res['T2'])}</span><br><small>PERM 100F</small></div><div style='margin-top:10px;color:gold;text-align:center'>TOTAL 200F pour viser 2500F (2/5) | POOL: {' - '.join(res['POOL'])}</div></div><div style='margin-top:15px'><a href='/backtest?jeu={jeu}' style='display:block;background:#25D366;color:#fff;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:bold'>TESTER BACKTEST V22</a></div></div></body></html>"
 
 @app.route('/backtest')
 def backtest():
-    jeu=request.args.get('jeu','MATINALE'); rows=fetch_all(jeu)
+    jeu=request.args.get('jeu','BENZ'); rows=fetch_all(jeu)
     if len(rows)<40: return f"<html><body style='background:#000;color:#fff;padding:12px'><a href='/' style='color:gold'>ACCUEIL</a><h3>Besoin 40 tirages, tu as {len(rows)}</h3></body></html>"
     chrono=list(reversed(rows)); wins=0; wins3=0; total=len(chrono)-30
     for i in range(30, len(chrono)):
         past=chrono[:i]
-        futur_haut=set([x.zfill(2) for x in chrono[i][4].split('-') if x.strip().isdigit()])
-        futur_bas=set([x.zfill(2) for x in chrono[i][5].split('-') if x.strip().isdigit()]) if chrono[i][3] in JEUX_10_BOULES and chrono[i][5] else set()
-        futur = futur_haut | futur_bas
-        if not futur: futur = futur_haut
-        res=moteur_v20(past, jeu)
-        best=max(len(futur.intersection(set(t))) for t in [res['T1'],res['T2'],res['T3'],res['T4']])
+        # past est ASC, moteur attend DESC -> on inverse
+        past_desc=list(reversed(past))
+        futur=set(get_ticket(chrono[i]))
+        res=moteur_v22(past_desc, jeu)
+        if not res: continue
+        best=max(len(futur.intersection(set(t))) for t in [res['T1'],res['T2']])
         if best>=2: wins+=1
         if best>=3: wins3+=1
     pct=wins/total*100 if total else 0
     pct3=wins3/total*100 if total else 0
-    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:12px;text-align:center'><a href='/' style='color:gold;float:left'>⬅ ACCUEIL</a><h2 style='color:gold'>BACKTEST {jeu} V20.1 - FILET</h2><div style='font-size:56px;color:#25D366;font-weight:bold'>{pct:.1f}%</div><div>Reussite 2/5 (2500F) - 4 tickets</div><div style='color:#888;margin-top:8px'>{wins}/{total}</div><div style='margin-top:15px;font-size:32px;color:gold'>{pct3:.1f}%</div><div>Reussite 3/5 (7500F)</div><div style='color:#888'>{wins3}/{total}</div><a href='/analyse?jeu={jeu}' style='display:block;background:gold;color:#111;padding:14px;border-radius:10px;margin-top:20px;text-decoration:none;font-weight:bold'>RETOUR ANALYSE</a></body></html>"
+    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:12px;text-align:center'><a href='/' style='color:gold;float:left'>⬅ ACCUEIL</a><h2 style='color:gold'>BACKTEST {jeu} V22 COSTAUD</h2><div style='font-size:56px;color:#25D366;font-weight:bold'>{pct:.1f}%</div><div>Reussite 2/5 (2500F) - 2 tickets 200F</div><div style='color:#888;margin-top:8px'>{wins}/{total}</div><div style='margin-top:15px;font-size:32px;color:gold'>{pct3:.1f}%</div><div>Reussite 3/5 (7500F)</div><div style='color:#888'>{wins3}/{total}</div><a href='/analyse?jeu={jeu}' style='display:block;background:gold;color:#111;padding:14px;border-radius:10px;margin-top:20px;text-decoration:none;font-weight:bold'>RETOUR ANALYSE</a></body></html>"
 
 @app.route('/historique', methods=['GET','POST'])
 def historique():
@@ -236,12 +316,10 @@ def historique():
         if not d: return "ANCIEN"
         try: y,m,dd=d.split('-'); return f"{dd}/{m}/{y}"
         except: return d
-    
     options_html=""
     for j in JEUX_LISTE:
         sel = "selected" if (jeu_filtre==j or (jeu_filtre=="TOUS" and j=="MATINALE")) else ""
         options_html+=f'<option {sel}>{j}</option>'
-
     filtres='<div style="display:flex;flex-wrap:wrap;gap:5px;margin:10px 0">'
     for j in ["TOUS"]+JEUX_LISTE:
         cnt=len(fetch_all() if j=="TOUS" else fetch_all(j))
@@ -251,8 +329,7 @@ def historique():
         filtres+=f"<a href='/historique?jeu={j}' style=\"background:{bg};color:{col};padding:6px 10px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:bold;border:1px solid gold\">{j} ({cnt})</a>"
     filtres+='</div>'
     cards=''.join([f"<div style='background:#151515;padding:8px;margin:4px 0;border-radius:8px;border-left:4px solid {'#25D366' if r[3] in JEUX_10_BOULES else 'gold'}'><b>{fmt(r[6])} {r[3]} #{r[7]}</b> {r[4]} { '/ '+r[5] if r[5] else ''}</div>" for r in rows[:400]]) or '<div style="color:#888;text-align:center">Base vide - Importe pour ce jeu</div>'
-    
-    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:8px'><a href='/' style='color:gold'>⬅ ACCUEIL</a><h3 style='color:gold;text-align:center'>HISTORIQUE V20.1 - {jeu_filtre} ({len(rows)})</h3><div style='background:#111;border:2px solid gold;padding:12px;border-radius:12px'>{msg}<form method='post' enctype='multipart/form-data'><select name='jeu_import' style='width:100%;padding:12px;border-radius:8px;margin-bottom:10px;background:#222;color:#fff;border:1px solid gold'>{options_html}</select><input type='file' name='file' style='width:100%;background:#222;color:#fff;padding:10px;border-radius:6px' accept='.txt'><textarea name='pasted_text' placeholder='Colle: 170 22/10/2026 WIN: 48-84-85-34-41 / 12-34-56-78-90' style='width:100%;height:80px;background:#222;color:#fff;border:1px solid #444;border-radius:8px;padding:8px;margin-top:8px'></textarea><button style='width:100%;background:#25D366;color:#fff;padding:14px;border:none;border-radius:10px;font-weight:bold;margin-top:10px'>📥 IMPORTER V20.1 dans {jeu_filtre if jeu_filtre!='TOUS' else 'jeu selectionne'}</button></form><div style='display:flex;gap:6px;margin-top:12px'><a href='/export/TXT?jeu={jeu_filtre}' style='flex:1;background:gold;color:#111;padding:10px;border-radius:8px;text-align:center;text-decoration:none;font-weight:bold'>💾 BACKUP {jeu_filtre}</a><a href='/reset' onclick=\"return confirm('Effacer TOUT?')\" style='flex:1;background:#ff3333;color:#fff;padding:10px;border-radius:8px;text-align:center;text-decoration:none'>🗑️ VIDER</a></div></div>{filtres}{cards}</body></html>"
+    return f"<html><body style='background:#000;color:#fff;font-family:Arial;padding:8px'><a href='/' style='color:gold'>⬅ ACCUEIL</a><h3 style='color:gold;text-align:center'>HISTORIQUE V22 - {jeu_filtre} ({len(rows)})</h3><div style='background:#111;border:2px solid gold;padding:12px;border-radius:12px'>{msg}<form method='post' enctype='multipart/form-data'><select name='jeu_import' style='width:100%;padding:12px;border-radius:8px;margin-bottom:10px;background:#222;color:#fff;border:1px solid gold'>{options_html}</select><input type='file' name='file' style='width:100%;background:#222;color:#fff;padding:10px;border-radius:6px' accept='.txt'><textarea name='pasted_text' placeholder='Colle: 170 22/10/2026 WIN: 48-84-85-34-41 / 12-34-56-78-90' style='width:100%;height:80px;background:#222;color:#fff;border:1px solid #444;border-radius:8px;padding:8px;margin-top:8px'></textarea><button style='width:100%;background:#25D366;color:#fff;padding:14px;border:none;border-radius:10px;font-weight:bold;margin-top:10px'>📥 IMPORTER V22 dans {jeu_filtre if jeu_filtre!='TOUS' else 'jeu selectionne'}</button></form><div style='display:flex;gap:6px;margin-top:12px'><a href='/export/TXT?jeu={jeu_filtre}' style='flex:1;background:gold;color:#111;padding:10px;border-radius:8px;text-align:center;text-decoration:none;font-weight:bold'>💾 BACKUP {jeu_filtre}</a><a href='/reset' onclick=\"return confirm('Effacer TOUT?')\" style='flex:1;background:#ff3333;color:#fff;padding:10px;border-radius:8px;text-align:center;text-decoration:none'>🗑️ VIDER</a></div></div>{filtres}{cards}</body></html>"
 
 @app.route('/reset')
 def reset():
@@ -270,7 +347,7 @@ def export_file(fmt):
         else: ds="01/01/2026"
         out.write(f"{r[7]} {ds} WIN: {r[4]} / {r[5]}\n" if r[5] else f"{r[7]} {ds} WIN: {r[4]}\n")
     mem=io.BytesIO(out.getvalue().encode('utf-8'))
-    return send_file(mem, as_attachment=True, download_name=f'BACKUP_{jeu}_{len(rows)}_V20_1.txt', mimetype='text/plain')
+    return send_file(mem, as_attachment=True, download_name=f'BACKUP_{jeu}_{len(rows)}_V22.txt', mimetype='text/plain')
 
 if __name__=='__main__':
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
